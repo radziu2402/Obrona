@@ -1,0 +1,602 @@
+\documentclass[xcolor={table,dvipsnames}, 10pt]{beamer}
+
+\usetheme{Madrid}
+\useinnertheme{circles}
+
+\usepackage{fontspec}
+\usepackage{polyglossia}
+\setmainlanguage{polish}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{tikz}
+\usepackage{xcolor}
+\usepackage{amsmath}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{listings}
+\usepackage{graphicx}
+\usetikzlibrary{positioning,shapes.geometric,arrows.meta,calc,trees}
+
+\definecolor{TechBlue}{rgb}{0.05, 0.2, 0.4}
+\definecolor{Accent}{rgb}{0.15, 0.45, 0.65}
+\definecolor{NodeGreen}{rgb}{0.2,  0.50, 0.30}
+\definecolor{NodeRed}  {rgb}{0.65, 0.15, 0.15}
+\definecolor{NodeOra}  {rgb}{0.75, 0.38, 0.08}
+
+\usecolortheme[named=TechBlue]{structure}
+\setbeamercolor{block title}{bg=TechBlue,fg=white}
+\setbeamercolor{block body}{bg=TechBlue!7,fg=black}
+\setbeamercolor{block title alerted}{bg=NodeRed!80,fg=white}
+\setbeamercolor{block body alerted}{bg=NodeRed!7,fg=black}
+\setbeamercolor{block title example}{bg=NodeGreen!70!black,fg=white}
+\setbeamercolor{block body example}{bg=NodeGreen!8,fg=black}
+
+\setbeamertemplate{footline}{
+    \leavevmode\hbox{%
+    \begin{beamercolorbox}[wd=.85\paperwidth,ht=2.75ex,dp=1.25ex,leftskip=1em]{author in head/foot}
+        \usebeamerfont{author in head/foot}\insertshorttitle
+    \end{beamercolorbox}%
+    \begin{beamercolorbox}[wd=.15\paperwidth,ht=2.75ex,dp=1.25ex,rightskip=1em]{date in head/foot}
+        \hfill\usebeamerfont{date in head/foot}\insertframenumber{} / \inserttotalframenumber
+    \end{beamercolorbox}}\vspace{0.5ex}
+}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{TechBlue}\bfseries,
+  stringstyle=\color{NodeGreen},
+  commentstyle=\color{gray}\itshape,
+  breaklines=true, frame=none,
+  backgroundcolor=\color{TechBlue!5},
+  xleftmargin=6pt, xrightmargin=6pt,
+}
+
+\tikzset{
+  box/.style={rectangle,rounded corners=3pt,draw=TechBlue!70,
+              minimum width=2.3cm,minimum height=0.58cm,
+              fill=TechBlue!6,align=center,font=\scriptsize},
+}
+
+\title[Efektywność przetwarzania równoległego w Java Stream API]{%
+  Efektywność mechanizmów przetwarzania\\równoległego w Java Stream API}
+\subtitle{Wydział Informatyki i Telekomunikacji}
+\author[R.~Zimoch]{Radosław Zimoch\\[0.4em]{\small Promotor: dr inż.\ Tomasz Kubik}}
+\institute[PWr]{Politechnika Wrocławska}
+\date{Semestr letni 2025/2026}
+
+\begin{document}
+
+% ─── 1. Tytuł ────────────────────────────────────────────────────────────────
+\begin{frame}[plain]{}\titlepage\end{frame}
+
+% ─── 2. Motywacja i cel ──────────────────────────────────────────────────────
+\begin{frame}[fragile,shrink=10]{Motywacja i cel pracy}
+  \begin{columns}[T,onlytextwidth]
+  \begin{column}{0.46\textwidth}
+    \footnotesize
+    Java 8 obiecała proste zrównoleglenie:
+    \begin{lstlisting}[language=Java]
+// sekwencyjnie
+list.stream()
+    .mapToLong(Long::longValue)
+    .sum();
+
+// "szybciej" -- jedna zmiana
+list.parallelStream()
+    .mapToLong(Long::longValue)
+    .sum();
+    \end{lstlisting}
+
+    \vspace{0.4em}
+    Za tym jednym słowem kryje się cała maszyneria po prawej.
+    Każdy etap kosztuje -- przy małym zbiorze lub złej strukturze
+    danych ten koszt bywa \textbf{większy niż zysk}.
+
+    \vspace{0.4em}
+    \begin{alertblock}{}
+      \footnotesize
+      \textbf{78\%} zastosowań \texttt{parallelStream()} w projektach
+      open-source jest nieefektywnych lub błędnych.\\
+      {\tiny Khatchadourian \textit{et al.}, 2020}
+    \end{alertblock}
+  \end{column}
+  \begin{column}{0.52\textwidth}
+    \begin{block}{Cel pracy}
+      \footnotesize
+      Zmierzyć empirycznie \textbf{kiedy i dlaczego} to działa --
+      i podać inżynierowi konkretne liczby zamiast intuicji.
+    \end{block}
+    \vspace{0.3em}
+    \centering
+    \includegraphics[height=0.58\textheight]{rys02/spliterator_wspolpraca.png}\\
+    {\tiny Co dzieje się po wywołaniu \texttt{parallelStream()}}
+  \end{column}
+  \end{columns}
+\end{frame}
+
+% ─── Teoria ──────────────────────────────────────────────────────────────────
+\begin{frame}{Teoria -- skąd wiemy kiedy to ma sens}
+  \vfill
+  \begin{columns}[c,onlytextwidth]
+  \begin{column}{0.48\textwidth}
+    \begin{block}{Prawo Amdahla (1967)}
+      \footnotesize
+      Każdy program ma fragment, który \textbf{nie da się} zrównoleglić --
+      uruchomienie wątków, podział danych, scalanie wyników.
+      Ten fragment wyznacza twardy sufit przyspieszenia:
+      \[ S(n) = \frac{1}{(1-P) + \dfrac{P}{n}} \]
+      $P$ -- część programu, którą można zrównoleglić,
+      $n$ -- liczba wątków.\\[4pt]
+      Przykład: jeśli 5\% zawsze działa sekwencyjnie ($P{=}0{,}95$),
+      sufit wynosi $\mathbf{20\times}$ -- bez względu na liczbę rdzeni.
+    \end{block}
+  \end{column}
+  \begin{column}{0.48\textwidth}
+    \begin{block}{Model $N \cdot Q$ -- próg opłacalności}
+      \footnotesize
+      Uruchomienie równoległości zawsze wiąże się z kosztem startowym --
+      uruchomienie wątków, podział danych.
+      Żeby się opłacało, czas obliczeń musi ten koszt wyraźnie przekroczyć:
+      \[ N \cdot Q \gg T_{\text{startowy}} \]
+      $N$ -- liczba elementów, \quad $Q$ -- czas jednej operacji.\\[4pt]
+      Im droższa operacja, tym wcześniej równoległość staje się opłacalna.
+    \end{block}
+  \end{column}
+  \end{columns}
+  \vfill
+\end{frame}
+
+% ─── 3. Metodyka ─────────────────────────────────────────────────────────────
+\begin{frame}{Metodyka badań}
+  \begin{columns}[c,onlytextwidth]
+  \begin{column}{0.52\textwidth}
+    \footnotesize
+    Benchmarki pisane w \textbf{JMH 1.37} -- framework dedykowany pomiarom
+    w JVM. Kontroluje rozgrzewanie kompilatora JIT i izoluje losowe skoki
+    garbage collectora, dzięki czemu wyniki są powtarzalne.
+    OpenJDK 25, Ryzen 7 7800X3D.
+    Każdy wynik to średnia z 30 przebiegów -- margines błędu poniżej $3{,}3\%$.
+
+    \vspace{0.7em}
+    Co mierzyłem:
+    \vspace{0.3em}
+    \begin{tabular}{@{}p{6.1cm}@{}}
+    \toprule
+    Jak różne struktury danych dzielą pracę między wątki \\
+    Od jakiego rozmiaru zbioru równoległość zaczyna się opłacać \\
+    Jak zadania CPU kontra I/O reagują na zrównoleglenie \\
+    Czy prawo Amdahla pasuje do prawdziwych wyników \\
+    \textbf{4 własne implementacje \texttt{Spliterator}} \\
+    \textbf{12 różnych operacji terminalnych} \\
+    \bottomrule
+    \end{tabular}
+  \end{column}
+  \begin{column}{0.45\textwidth}
+    \begin{exampleblock}{Własne implementacje \texttt{Spliterator}}
+      \footnotesize
+      Napisałem cztery własne warianty mechanizmu podziału danych,
+      żeby sprawdzić jak drobna zmiana w implementacji
+      przekłada się na wynik końcowy.
+    \end{exampleblock}
+    \vspace{0.5em}
+    \begin{block}{Weryfikacja na drugim sprzęcie}
+      \footnotesize
+      Kluczowe wyniki powtórzone na Intel i5-10300H
+      (8\,MB L3) -- żeby sprawdzić, co jest zasługą
+      algorytmu, a co ogromnego cache'u Ryzena.
+    \end{block}
+  \end{column}
+  \end{columns}
+\end{frame}
+
+% ─── Hipotezy ─────────────────────────────────────────────────────────────────
+\begin{frame}{Co zakładałem przed badaniami}
+  \vfill
+  \begin{center}
+  \footnotesize
+  \renewcommand{\arraystretch}{1.6}
+  \begin{tabular}{@{}p{0.5cm}p{10.2cm}@{}}
+  \toprule
+  & \textbf{Hipoteza} \\
+  \midrule
+  \textbf{H1} &
+    Struktury z ciągłą pamięcią (ArrayList, long[]) będą zawsze szybsze
+    od list wiązanych i zbiorów takich jak TreeSet czy HashSet. \\
+  \textbf{H2} &
+    Im droższa operacja na jednym elemencie, tym szybciej zrównoleglenie
+    zaczyna się opłacać -- próg maleje wraz z kosztem. \\
+  \textbf{H3} &
+    Zadania obliczeniowe będą dobrze skalować z liczbą wątków.
+    Zadania I/O-bound (sieć, sleep) zagłodzą pulę gdy zadań jest więcej niż wątków. \\
+  \textbf{H4} &
+    Mechanizm kradzieży zadań między wątkami (work-stealing)
+    skutecznie wyrówna nierówny podział pracy. \\
+  \textbf{H5} &
+    Błąd w implementacji własnego mechanizmu podziału danych
+    spowolni program dramatycznie przy dużych zbiorach. \\
+  \textbf{H6} &
+    Operacje terminalne wymagające scalania cząstkowych wyników
+    będą dawać gorsze przyspieszenie niż proste agregacje. \\
+  \bottomrule
+  \end{tabular}
+  \end{center}
+  \vfill
+\end{frame}
+
+% ─── 4. Dekompozycja struktur danych ─────────────────────────────────────────
+\begin{frame}[shrink=5]{Dekompozycja struktur danych -- przyspieszenie vs.\ rozmiar}
+  \begin{columns}[c,onlytextwidth]
+  \begin{column}{0.58\textwidth}
+  \begin{tikzpicture}
+  \begin{semilogxaxis}[
+    width=\linewidth, height=5.5cm,
+    xlabel={\footnotesize Rozmiar zbioru $N$},
+    ylabel={\footnotesize Przyspieszenie $S$},
+    legend style={font=\tiny,at={(0.02,0.98)},anchor=north west},
+    grid=major, grid style={dashed,gray!30},
+    xtick={100,1000,10000,100000,1000000},
+    xticklabels={100,1k,10k,100k,1M},
+    x tick label style={font=\tiny},
+    y tick label style={font=\tiny},
+    ymin=0,ymax=10,
+    log ticks with fixed point,
+  ]
+    \addplot[color=blue,mark=square*,thick,mark size=1.5pt]
+      coordinates {(100,0.01)(1000,0.07)(10000,0.84)(100000,2.43)(1000000,4.09)};
+    \addlegendentry{\texttt{ArrayList} \;$S{=}4{,}09$}
+    \addplot[color=red,mark=triangle*,thick,mark size=2pt]
+      coordinates {(100,0.02)(1000,0.09)(10000,0.40)(100000,0.27)(1000000,0.64)};
+    \addlegendentry{\texttt{LinkedList} \;$S{=}0{,}64$ {\tiny(\textbf{zawsze wolniej!})}}
+    \addplot[color=black,mark=diamond*,thick,mark size=1.5pt]
+      coordinates {(100,0.00)(1000,0.04)(10000,0.43)(100000,3.27)(1000000,4.99)};
+    \addlegendentry{\texttt{long[]} \;$S{=}4{,}99$}
+    \addplot[color=green!60!black,mark=pentagon*,thick,mark size=1.5pt]
+      coordinates {(100,0.05)(1000,0.55)(10000,1.26)(100000,4.99)(1000000,8.71)};
+    \addlegendentry{\texttt{TreeSet} \;$S{=}8{,}71$}
+    \addplot[color=gray,dashed,thin]
+      coordinates {(100,1)(1000000,1)};
+    \addlegendentry{próg $S{=}1$}
+  \end{semilogxaxis}
+  \end{tikzpicture}
+  \end{column}
+  \begin{column}{0.38\textwidth}
+    \footnotesize
+    \begin{alertblock}{\texttt{LinkedList} -- zawsze wolniej}
+      \footnotesize
+      Żeby podzielić listę na pół, JVM musi ją przejść od początku.
+      Ten koszt pochłania cały zysk z równoległości -- niezależnie od rozmiaru zbioru.
+    \end{alertblock}
+
+    \vspace{0.5em}
+    \textbf{Wpływ rozmiaru pamięci L3:}\\[4pt]
+    {\scriptsize Przyspieszenie przy $N{=}1\,000\,000$:}
+    \vspace{2pt}
+    \begin{tabular}{lcc}
+    \toprule
+    {\scriptsize\textbf{Struktura}} & {\scriptsize\textbf{Ryzen}} & {\scriptsize\textbf{Intel i5}} \\
+    {\scriptsize} & {\scriptsize 96\,MB L3} & {\scriptsize 8\,MB L3} \\
+    \midrule
+    {\scriptsize\texttt{ArrayList}}  & {\scriptsize 4,09} & {\scriptsize 2,99} \\
+    {\scriptsize\texttt{TreeSet}}    & {\scriptsize\textbf{8,71}} & {\scriptsize\textbf{3,13}} \\
+    {\scriptsize\texttt{LinkedList}} & {\scriptsize 0,64} & {\scriptsize 0,80} \\
+    \bottomrule
+    \end{tabular}
+
+    \vspace{0.4em}
+    {\scriptsize \texttt{TreeSet} spada z $8{,}71$ do $3{,}13$ -- ogromna L3 Ryzena
+    chowała całą kolekcję w cache. Na typowym sprzęcie efekt znika.}
+  \end{column}
+  \end{columns}
+\end{frame}
+
+% ─── 5. Autorskie Spliteratory ───────────────────────────────────────────────
+\begin{frame}{Autorskie implementacje \texttt{Spliterator} -- co wniosły}
+  \vfill
+  \begin{columns}[c,onlytextwidth]
+  \begin{column}{0.50\textwidth}
+    \footnotesize
+    \renewcommand{\arraystretch}{1.5}
+    \begin{tabular}{@{}lr@{}}
+    \toprule
+    \textbf{Implementacja} & \textbf{Wynik vs JDK} \\
+    \midrule
+    \texttt{SkipSpliterator}       & \textbf{408\texttimes\ wolniej} \\
+    \texttt{FixedSkipSpliterator}  & $2{,}3$--$3{,}3\times$ wolniej \\
+    \texttt{IndexedSpliterator}    & $+58\%$ narzutu \\
+    \texttt{BatchSpliterator}      & \textbf{$+8\%$ szybciej} \\
+    \bottomrule
+    \end{tabular}
+  \end{column}
+  \begin{column}{0.47\textwidth}
+    \begin{exampleblock}{\texttt{BatchSpliterator} -- jak?}
+      \footnotesize
+      Zamiana jednej metody na pętlę \texttt{for} --
+      kompilator JIT może wektoryzować obliczenia.\\[4pt]
+      Efekt: \textbf{+8\% nad wbudowanym JDK} przy $N{=}1M$.\\
+      Zero zmian w logice aplikacji.
+    \end{exampleblock}
+
+    \vspace{0.6em}
+    \begin{alertblock}{Kluczowe odkrycie}
+      \footnotesize
+      Degeneracja $O(N^2)$ w \texttt{SkipSpliterator}
+      jest \textbf{niewidoczna} przy $N < 1\,000$.\\[3pt]
+      Ujawnia się dopiero przy $N > 10\,000$.
+    \end{alertblock}
+  \end{column}
+  \end{columns}
+  \vfill
+\end{frame}
+
+% ─── 6. Operacje terminalne ───────────────────────────────────────────────────
+\begin{frame}[shrink=5]{Operacje terminalne -- rozpiętość przyspieszenia}
+  \begin{columns}[c,onlytextwidth]
+  \begin{column}{0.60\textwidth}
+  \begin{tikzpicture}
+  \begin{axis}[
+    width=\linewidth, height=5.0cm,
+    ybar, bar width=6pt,
+    ylabel={\footnotesize Przyspieszenie $S$},
+    symbolic x coords={sum(), reduce(), summingLong(),
+      toList(), groupBy(), groupByCnt(),
+      partBy(E), partBy(P), toMap(), toMap\_m(), joining(), joining\_t()},
+    xtick=data,
+    x tick label style={rotate=52,anchor=east,font=\ttfamily\tiny},
+    y tick label style={font=\tiny},
+    ymin=0,ymax=16,ytick={0,2,4,6,8,10,12,14,16},
+    grid=major, grid style={dashed,gray!30},
+  ]
+    \addplot[fill=TechBlue!65,draw=TechBlue,
+             nodes near coords,
+             nodes near coords style={font=\tiny,rotate=90,anchor=west}] coordinates {
+      (sum(),4.17) (reduce(),2.76) (summingLong(),14.42)
+      (toList(),2.60) (groupBy(),3.32) (groupByCnt(),8.02)
+      (partBy(E),2.54) (partBy(P),6.38)
+      (toMap(),0.58) (toMap\_m(),5.46) (joining(),2.88) (joining\_t(),4.03)
+    };
+    \draw[red!70,dashed,line width=1pt] (rel axis cs:0,0.0625) -- (rel axis cs:1,0.0625);
+  \end{axis}
+  \end{tikzpicture}
+  \end{column}
+  \begin{column}{0.37\textwidth}
+    \footnotesize
+    \begin{exampleblock}{\texttt{summingLong()} -- $\mathbf{14{,}42\times}$}
+      \footnotesize
+      Każdy wątek zlicza lokalnie do własnej zmiennej --
+      nie ma blokad, nie ma współdzielonej pamięci.
+      Scalenie to jedno dodanie kilku liczb.\\[3pt]
+      Najlepszy wynik w całym badaniu.
+    \end{exampleblock}
+
+    \vspace{0.5em}
+    \begin{alertblock}{\texttt{toMap()} -- $\mathbf{0{,}58\times}$ (wolniej!)}
+      \footnotesize
+      Wątki muszą się blokować przy każdym wstawieniu do wspólnej mapy.
+      Im więcej wątków, tym dłużej stoją w kolejce -- równoległość szkodzi.
+    \end{alertblock}
+
+    \vspace{0.5em}
+    {\footnotesize Rozpiętość między najlepszym a najgorszym: \textbf{25\texttimes}.
+    Wybór operacji terminalnej ma tu większy wpływ niż sam fakt zrównoleglenia.}
+  \end{column}
+  \end{columns}
+\end{frame}
+
+% ─── 7. Próg opłacalności ────────────────────────────────────────────────────
+\begin{frame}{Kiedy \texttt{parallelStream()} się opłaca}
+  \vfill
+  \begin{columns}[c,onlytextwidth]
+  \begin{column}{0.50\textwidth}
+    \footnotesize
+    Każde wywołanie \texttt{parallelStream()} wiąże się z kosztem startowym
+    $\approx\mathbf{4{,}5\;\mu s}$ -- tyle zajmuje podział danych i rozesłanie
+    zadań do wątków, zanim cokolwiek faktycznie policzy.
+    Przy małych zbiorach ten narzut pochłania cały zysk z równoległości.
+
+    \vspace{0.8em}
+    \begin{tabular}{lc}
+    \toprule
+    \textbf{Operacja} & \textbf{Min. opłacalny $N$} \\
+    \midrule
+    Sumowanie liczb             & $\approx 12\,000$ \\
+    Test pierwszości            & $\approx 2\,000$  \\
+    \texttt{String.toUpperCase} & $\approx 500$     \\
+    \bottomrule
+    \end{tabular}
+
+    \vspace{0.8em}
+    Im droższa operacja na elemencie, tym mniejszy próg $N$.\\
+    Im tańsza -- tym dłużej trzeba czekać na zysk.
+  \end{column}
+  \begin{column}{0.46\textwidth}
+    \begin{block}{Weryfikacja prawa Amdahla}
+      \footnotesize
+      Fork/Join zawsze ma $\approx 7\%$ sekwencyjnego narzutu,
+      co ogranicza maksymalne przyspieszenie do $S_{\max} \approx 14{,}3$.\\[6pt]
+      \begin{tabular}{rcc}
+      \toprule
+      Wątki $p$ & $S$ (pomiar) & $S$ (Amdahl) \\
+      \midrule
+      2  & 1,28 & 1,87 \\
+      4  & 2,51 & 3,31 \\
+      8  & 4,64 & 5,37 \\
+      16 & \textbf{7,60} & 7,80 \\
+      \bottomrule
+      \end{tabular}
+      \\[6pt]
+      Przy 16 wątkach pomiary trafiają w teorię z dokładnością \textbf{97\%}.
+    \end{block}
+  \end{column}
+  \end{columns}
+  \vfill
+\end{frame}
+
+% ─── 8. Największe przyspieszenia ────────────────────────────────────────────
+\begin{frame}{Największe uzyskane przyspieszenia -- zestawienie}
+  \begin{columns}[c,onlytextwidth]
+  \begin{column}{0.52\textwidth}
+    \footnotesize
+    Przyspieszenie $S$ = ile razy szybszy niż sekwencyjny.\\
+    Wyniki przy $N{=}1\,000\,000$, 15 wątkach.
+
+    \vspace{0.5em}
+    \begin{tabular}{lrr}
+    \toprule
+    \textbf{Operacja} & $T_{\text{seq}}$ & $S$ \\
+    \midrule
+    \texttt{summingLong()}  & 382\,$\mu$s  & \textbf{14,42} \\
+    Silnia modulo           & 43\,ms        & \textbf{11,23} \\
+    Szybkie potęgowanie     & 29\,ms        & \textbf{10,85} \\
+    \texttt{groupBy()} cnt  & --            & 8,02 \\
+    Sprawdzanie pierwszości & 50\,ms        & 7,62 \\
+    Sumowanie (proste)      & 382\,$\mu$s   & 4,45 \\
+    \texttt{LinkedList}     & --            & 0,64 \\
+    \texttt{toMap()}        & --            & \textbf{0,58} \\
+    \bottomrule
+    \end{tabular}
+  \end{column}
+  \begin{column}{0.45\textwidth}
+    \begin{exampleblock}{Drogie obliczenia skalują najlepiej}
+      \footnotesize
+      Silnia i potęgowanie mają $T_{\text{seq}} \approx 30$--$43\,\text{ms}$ --
+      każdy element kosztuje naprawdę dużo.
+      Narzut równoległości staje się pomijalny.\\[4pt]
+      Stąd przyspieszenie $>10\times$ -- więcej niż
+      przy prostych operacjach na tych samych danych.
+    \end{exampleblock}
+
+    \vspace{0.5em}
+    \begin{block}{Paradoks w tabeli}
+      \footnotesize
+      \texttt{summingLong()} i \textit{Sumowanie (proste)} mają
+      \textbf{ten sam} $T_{\text{seq}} = 382\,\mu$s.\\[3pt]
+      Ale $S$ wynosi odpowiednio $14{,}42$ i $4{,}45$.\\[3pt]
+      Różnica: sposób implementacji operacji,\\
+      nie koszt sekwencyjny.
+    \end{block}
+  \end{column}
+  \end{columns}
+\end{frame}
+
+% ─── I/O-bound ───────────────────────────────────────────────────────────────
+\begin{frame}{Zadania I/O-bound -- domyślna pula nie wystarcza}
+  \vfill
+  \begin{columns}[c,onlytextwidth]
+  \begin{column}{0.48\textwidth}
+    \footnotesize
+    Domyślna pula wątków w Javie ma tyle wątków ile rdzeni CPU.
+    Dla zadań obliczeniowych to idealne dopasowanie.\\[0.6em]
+    Ale przy I/O (sieć, dysk, sleep) wątki przez większość czasu
+    \textbf{stoją i czekają} -- pula jest zajęta, nowe zadania stoją w kolejce.\\[0.6em]
+    Rozwiązanie: własna pula dopasowana do liczby \textbf{równoczesnych zadań},
+    nie do liczby rdzeni.
+  \end{column}
+  \begin{column}{0.48\textwidth}
+    \footnotesize
+    Symulacja: $N$ zadań z \texttt{sleep(1ms)}, 15 wątków w domyślnej puli.
+    \vspace{0.4em}
+    \renewcommand{\arraystretch}{1.3}
+    \begin{tabular}{rcc}
+    \toprule
+    \textbf{$N$} & \textbf{Domyślna} & \textbf{\texttt{pool(32)}} \\
+    \midrule
+    16  & 15,7\,ms & 15,7\,ms \\
+    32  & 31,6\,ms & \textbf{15,8\,ms} \\
+    64  & 63,0\,ms & \textbf{31,6\,ms} \\
+    128 & 125,9\,ms & \textbf{63,2\,ms} \\
+    \bottomrule
+    \end{tabular}
+    \vspace{0.4em}\\
+    Gdy zadań jest więcej niż wątków w puli, własna pula jest \textbf{2$\times$ szybsza} --
+    i zysk rośnie wraz z liczbą zadań.
+  \end{column}
+  \end{columns}
+  \vfill
+\end{frame}
+
+% ─── Mapa hipotez ─────────────────────────────────────────────────────────────
+\begin{frame}[shrink=5]{Co wyszło z każdej hipotezy}
+  \vfill
+  \begin{center}
+  \footnotesize
+  \renewcommand{\arraystretch}{1.6}
+  \begin{tabular}{@{}p{0.45cm}p{5.6cm}p{4.0cm}@{}}
+  \toprule
+  & \textbf{Hipoteza} & \textbf{Wynik} \\
+  \midrule
+  \textbf{H1} &
+    Struktury tablicowe zawsze lepsze od wskaźnikowych &
+    \textbf{Częściowo} -- TreeSet pobił ArrayList, ale tylko na Ryzenie z 96\,MB cache.
+    Na Intel i5 (8\,MB) wyniki się wyrównują \\
+  \textbf{H2} &
+    Droższy element $\Rightarrow$ niższy próg $N$ &
+    \textbf{Potwierdzona} -- model N·Q się sprawdza;
+    dla String wynik zaburzył GC (zgodnie z hipotezą) \\
+  \textbf{H3} &
+    CPU skaluje; I/O zagłodzi pulę gwałtownie &
+    \textbf{Częściowo} -- CPU tak; degradacja I/O jest płynna, nie skokowa \\
+  \textbf{H4} &
+    Work-stealing wyrówna nierówny podział pracy &
+    \textbf{Potwierdzona} -- nierówny rozkład kosztów elementów nie obniża istotnie przyspieszenia \\
+  \textbf{H5} &
+    Błąd \texttt{Spliteratora} spowolni drastycznie przy dużych $N$ &
+    \textbf{Potwierdzona} -- 408$\times$ wolniej przy $N{=}100\,000$ \\
+  \textbf{H6} &
+    Drogie scalanie wyników $\Rightarrow$ gorsze przyspieszenie &
+    \textbf{Częściowo} -- alokacja pamięci jest równie ważna jak scalanie \\
+  \bottomrule
+  \end{tabular}
+  \end{center}
+  \vfill
+\end{frame}
+
+% ─── 9. Wytyczne ─────────────────────────────────────────────────────────────
+\begin{frame}{Co z tego wynika praktycznie}
+  \vfill
+  \begin{center}
+  \footnotesize
+  \renewcommand{\arraystretch}{1.6}
+  \begin{tabular}{@{}p{0.55cm}p{10.2cm}@{}}
+  \toprule
+  & \textbf{Zasada} \\
+  \midrule
+  \textcolor{TechBlue}{\textbf{W1}} &
+    Zanim użyjesz \texttt{parallelStream()}, oszacuj rozmiar danych i koszt operacji.
+    Dla prostego sumowania opłaca się dopiero od $N{>}12\,000$ -- poniżej tego progu
+    sekwencyjny jest \textbf{szybszy}. \\
+  \textcolor{TechBlue}{\textbf{W2}} &
+    \texttt{LinkedList} w strumieniu równoległym \textbf{zawsze} traci, niezależnie od rozmiaru.
+    Wyniki na \texttt{TreeSet}/\texttt{HashSet} zależą od rozmiaru cache L3 -- zawsze weryfikuj
+    na docelowym sprzęcie, nie tylko na swoim. \\
+  \textcolor{TechBlue}{\textbf{W3}} &
+    Zadania I/O-bound (sieć, dysk, sleep): utwórz własny \texttt{ForkJoinPool(n)},
+    gdzie $n$ to liczba równoczesnych zadań, nie liczba rdzeni.
+    Domyślna pula jest za mała i kolejkuje zadania sekwencyjnie. \\
+  \textcolor{TechBlue}{\textbf{W4}} &
+    Przed użyciem \texttt{parallelStream()} sprawdź jaką operację terminalną stosujesz --
+    to może być ważniejsze niż samo zrównoleglenie.
+    Zakres wyników: \texttt{summingLong()} $S{=}14{,}4$; \texttt{reduce()} $S{=}2{,}8$;
+    \texttt{toMap()} z bijekcją $S{=}0{,}58$. \\
+  \bottomrule
+  \end{tabular}
+  \end{center}
+  \vfill
+\end{frame}
+
+% ─── 9. Dziękuję ─────────────────────────────────────────────────────────────
+\begin{frame}[plain]{~}
+  \vspace{1.8em}
+  \centering
+  {\LARGE\textbf{Dziękuję za uwagę}}\\[2.5em]
+  \begin{tikzpicture}
+    \node[box,minimum width=9cm,fill=TechBlue!10,
+          text width=8.8cm,align=center,font=\footnotesize] {
+      \textbf{Radosław Zimoch}\\[4pt]
+      Promotor: dr inż.\ Tomasz Kubik\\[4pt]
+      Wydział Informatyki i Telekomunikacji, Politechnika Wrocławska\\[4pt]
+      \textit{Efektywność mechanizmów przetwarzania równoległego w Java Stream API}
+    };
+  \end{tikzpicture}
+\end{frame}
+
+\end{document}
